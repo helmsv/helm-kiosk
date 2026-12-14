@@ -88,8 +88,13 @@ module.exports = async (req, res) => {
         signer_first, signer_last,
         signed_at, status, returned_at,
         COALESCE(note, '') AS note,
-        COALESCE(phone, '') AS phone
-      FROM rental_agreements
+        COALESCE(phone, '') AS phone,
+        CASE WHEN a.status = 'RETURNED' THEN (
+          SELECT max(e.id) FROM return_events e
+          WHERE e.agreement_id = a.id AND e.voided_at IS NULL
+          HAVING count(*) = 1 AND max(e.returned_at) = a.returned_at
+        ) END AS return_event_id
+      FROM rental_agreements a
       ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
       ORDER BY signed_at DESC
       LIMIT 500;

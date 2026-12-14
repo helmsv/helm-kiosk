@@ -17,7 +17,8 @@ const SCHEMA_READY_SQL = `
       ('rental_agreements','template_id'), ('return_events','id'),
       ('return_events','agreement_id'), ('return_events','returned_at'),
       ('return_events','returned_by'), ('return_events','notes'),
-      ('return_events','exported_at')
+      ('return_events','exported_at'), ('return_events','voided_at'),
+      ('return_events','voided_by')
     ) AS required(relation_name, column_name)
     WHERE NOT EXISTS (
       SELECT 1 FROM pg_attribute a
@@ -31,7 +32,8 @@ const SCHEMA_READY_SQL = `
     SELECT 1 FROM (VALUES
       ('rental_agreements','idx_agreements_status'),
       ('rental_agreements','idx_agreements_signed_at'),
-      ('return_events','idx_events_returned_at')
+      ('return_events','idx_events_returned_at'),
+      ('return_events','idx_events_current_agreement')
     ) AS required(relation_name, index_name)
     WHERE NOT EXISTS (
       SELECT 1 FROM pg_index WHERE indexrelid = to_regclass(required.index_name)
@@ -85,7 +87,13 @@ async function initializeSchema() {
       );
     `);
 
-    // inside ensureSchema(), after your table creation:
+    // Preserve the original return date, comment and export history on correction.
+    await client.query(`
+      ALTER TABLE return_events
+        ADD COLUMN IF NOT EXISTS voided_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS voided_by UUID;
+    `);
+
     await client.query(`
       ALTER TABLE rental_agreements
         ADD COLUMN IF NOT EXISTS waiver_id text,
@@ -107,6 +115,9 @@ async function initializeSchema() {
     await client.query(`CREATE INDEX IF NOT EXISTS idx_agreements_status ON rental_agreements(status);`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_agreements_signed_at ON rental_agreements(signed_at);`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_events_returned_at ON return_events(returned_at);`);
+
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_events_current_agreement
+      ON return_events(agreement_id) WHERE voided_at IS NULL;`);
 
     await client.query("COMMIT");
   } catch (e) {

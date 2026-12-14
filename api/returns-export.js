@@ -32,7 +32,7 @@ module.exports = async (req, res) => {
     const from = parseISODateOnly((req.query.from || "").toString().trim());
     const to = parseISODateOnly((req.query.to || "").toString().trim());
 
-    const where = [];
+    const where = ["e.voided_at IS NULL"];
     const params = [];
     let p = 1;
 

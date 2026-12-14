@@ -24,6 +24,10 @@
     .toast { margin-top: 10px; font-size: 13px; }
     .right { margin-left: auto; }
     .actions { white-space: nowrap; display: flex; gap: 8px; align-items: center; }
+    @media (min-width: 640px) and (max-width: 900px) {
+      .actions { flex-direction: column; align-items: stretch; white-space: normal; }
+    }
+    #undoSummary { overflow-wrap: anywhere; }
 
     /* dialog styling (updated to prevent overflow) */
     dialog {
@@ -106,7 +110,7 @@
           <input id="exportTo" type="date" />
         </div>
         <button id="exportBtn">Export returns CSV</button>
-        <span class="toast" id="toast"></span>
+        <span class="toast" id="toast" role="status"></span>
       </div>
     </div>
   </div>
@@ -135,6 +139,16 @@
         <button type="submit" class="primary" id="confirmReturnBtn">Confirm return</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="undoDialog" aria-labelledby="undoTitle" aria-describedby="undoSummary undoEffect">
+    <h3 id="undoTitle" style="margin:0 0 10px;">Undo this return?</h3>
+    <p id="undoSummary"></p>
+    <p id="undoEffect">Only confirm if the gear is still out. This clears the return date and removes the return from future CSV exports. Notes and return history are kept.</p>
+    <div class="rental-dialog-actions" style="display:flex;gap:10px;justify-content:flex-end;margin-top:12px;">
+      <button type="button" id="cancelUndoBtn" autofocus>Cancel</button>
+      <button type="button" class="primary" id="confirmUndoBtn">Mark as OUT</button>
+    </div>
   </dialog>
 
   <!-- Note dialog -->
@@ -216,6 +230,29 @@
   }
 
   const dialogCleanups = new Map();
+  function confirmUndo(summary) {
+    const dialog = el("undoDialog");
+    dialogCleanups.get(dialog)?.(null);
+    el("undoSummary").textContent = summary;
+    return new Promise(resolve => {
+      const controller = new AbortController();
+      const options = { signal: controller.signal };
+      function finish(confirmed) {
+        controller.abort();
+        dialogCleanups.delete(dialog);
+        el("undoSummary").textContent = "";
+        if (dialog.open) dialog.close();
+        resolve(confirmed);
+      }
+      dialogCleanups.set(dialog, finish);
+      el("cancelUndoBtn").addEventListener("click", () => finish(false), options);
+      el("confirmUndoBtn").addEventListener("click", () => finish(true), options);
+      dialog.addEventListener("cancel", event => { event.preventDefault(); finish(false); }, options);
+      dialog.addEventListener("close", () => { if (!dialog.open) finish(false); }, options);
+      dialog.showModal();
+    });
+  }
+
   async function openReturnDialog(defaultDateYMD) {
     return new Promise((resolve) => {
       const dlg = el("returnDialog");
@@ -346,11 +383,18 @@
 
         const status = (a.status || "").toString();
         const returnedAt = a.returned_at ? fmtDate(a.returned_at) : "";
-        const canReturn = status === "OUT";
 
         const note = (a.note || "").toString();
         const safeNote = escapeHTML(note);
         const safeId = escapeHTML(a.id);
+        let action = '<span class="muted">—</span>';
+        if (status === "OUT") {
+          action = `<button data-action="return" data-id="${safeId}" class="primary">Return</button>`;
+        } else if (status === "RETURNED") {
+          action = returnedAt && /^[1-9]\d*$/.test(a.return_event_id)
+            ? `<button data-action="undo" data-id="${safeId}" data-event-id="${escapeHTML(a.return_event_id)}">Undo return</button>`
+            : '<span class="muted" title="No matching return event. Check the agreement before making changes.">Undo unavailable</span>';
+        }
 
         tr.innerHTML = `
           <td role="cell" data-label="Signed"><span>${escapeHTML(fmtDate(a.signed_at))}</span></td>
@@ -360,7 +404,7 @@
           <td role="cell" data-label="Status"><span>${escapeHTML(status)}</span></td>
           <td role="cell" data-label="Returned"><span>${escapeHTML(returnedAt)}</span></td>
           <td role="cell" data-label="Actions" class="rental-actions-cell actions">
-            ${canReturn ? `<button data-action="return" data-id="${safeId}" class="primary">Return</button>` : `<span class="muted">—</span>`}
+            ${action}
             <button data-action="note" data-id="${safeId}" data-note="${safeNote}">Note</button>
           </td>
         `;
@@ -369,6 +413,9 @@
 
       tbody.querySelectorAll('button[data-action="return"]').forEach((btn) => {
         btn.addEventListener("click", () => doReturn(btn));
+      });
+      tbody.querySelectorAll('button[data-action="undo"]').forEach((btn) => {
+        btn.addEventListener("click", () => doUndo(btn));
       });
       tbody.querySelectorAll('button[data-action="note"]').forEach((btn) => {
         btn.addEventListener("click", () => doNote(btn));
@@ -410,6 +457,47 @@
     } catch (e) {
       setToast(e.message);
       btn.disabled = false;
+    }
+  }
+
+  async function doUndo(btn) {
+    if (btn.disabled || !StaffSession.isReady()) return;
+    const { id: agreementId, eventId: returnEventId } = btn.dataset;
+    const row = btn.closest("tr");
+    const signer = row.querySelector('[data-label="Signer"]').textContent;
+    const returnedAt = row.querySelector('[data-label="Returned"]').textContent;
+    if (!await confirmUndo(`${signer} · Agreement #${agreementId} · Returned ${returnedAt}`)) return;
+    if (!btn.isConnected || !StaffSession.isReady()) return;
+
+    btn.disabled = true;
+    let ended = false;
+    const stop = () => { ended = true; };
+    window.addEventListener("staff-session-ended", stop);
+    try {
+      setToast("Updating return…");
+      let message = "Could not verify the change. Check the current status before trying again.";
+      try {
+        const response = await StaffSession.fetch("/api/rentals-return", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "undo", agreementId, returnEventId })
+        });
+        if (response.ok) {
+          const { agreement } = await response.json();
+          if (String(agreement?.id) === agreementId && agreement.status === "OUT" && agreement.returned_at === null) {
+            message = `Agreement #${agreementId} is now OUT. The return date was cleared.`;
+          }
+        } else if (response.status === 409 || response.status === 404) {
+          message = "The return changed or is no longer available. Check the current agreement before trying again.";
+        }
+      } catch {
+        // A lost reply may follow a successful write. Read back instead of retrying.
+      }
+      if (ended || !StaffSession.isReady()) return;
+      await search();
+      if (!ended && StaffSession.isReady()) setToast(message);
+    } finally {
+      window.removeEventListener("staff-session-ended", stop);
     }
   }
 

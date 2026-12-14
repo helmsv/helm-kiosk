@@ -1,22 +1,33 @@
-const { requireStaff } = require('../lib/staff-auth');
-// api/rentals-return.js
+const { requireStaff } = require("../lib/staff-auth");
 const { getPool } = require("./_db");
 const { ensureSchema } = require("./_ensureSchema");
 
 async function readJson(req) {
-  return await new Promise((resolve, reject) => {
-    let data = "";
-    req.on("data", (c) => (data += c));
-    req.on("end", () => {
-      if (!data) return resolve({});
-      try {
-        resolve(JSON.parse(data));
-      } catch (e) {
-        reject(new Error("Invalid JSON body"));
-      }
-    });
-    req.on("error", reject);
-  });
+  if (req.body !== undefined) {
+    return typeof req.body === "string" || Buffer.isBuffer(req.body)
+      ? JSON.parse(String(req.body)) : req.body;
+  }
+  let data = "";
+  for await (const chunk of req) data += chunk;
+  return JSON.parse(data);
+}
+
+// PostgreSQL BIGSERIAL values arrive as strings. Never round an ID supplied by a client.
+function validId(value) {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value > 0;
+  return typeof value === "string" && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n;
+}
+
+// Only after requireStaff has verified this exact bearer through SnowOS. The
+// shared account ID is an audit field, never a local authorization decision.
+function verifiedAccountId(req) {
+  try {
+    const payload = req.headers.authorization.split(".")[1];
+    const { sub } = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    return typeof sub === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(sub) ? sub : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseReturnTimestamp(input) {
@@ -31,48 +42,59 @@ function parseReturnTimestamp(input) {
   return null;
 }
 
+// Caller holds the same agreement lock as the normal return path. Match
+// exactly one current event, even if a later return has the very same date.
+async function undoReturn(client, agreementId, eventId, accountId) {
+  const event = await client.query(
+    `UPDATE return_events e
+     SET voided_at = clock_timestamp(), voided_by = $3::uuid
+     FROM rental_agreements a
+     WHERE a.id = $1 AND a.status = 'RETURNED'
+       AND e.agreement_id = a.id AND e.id = $2
+       AND e.voided_at IS NULL AND e.returned_at = a.returned_at
+       AND NOT EXISTS (
+         SELECT 1 FROM return_events other
+         WHERE other.agreement_id = a.id AND other.voided_at IS NULL AND other.id <> e.id
+       );`,
+    [agreementId, eventId, accountId]
+  );
+  if (event.rowCount !== 1) return null;
+  const updated = await client.query(
+    `UPDATE rental_agreements
+     SET status = 'OUT', returned_at = NULL
+     WHERE id = $1 AND status = 'RETURNED'
+     RETURNING id, status, returned_at;`,
+    [agreementId]
+  );
+  return updated.rowCount === 1 ? updated.rows[0] : null;
+}
+
 module.exports = async (req, res) => {
   res.setHeader('Cache-Control', 'private, no-store');
   try { await requireStaff(req); } catch (error) { return res.status(error.status || 503).json({ error:error.message }); }
+  if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
+
+  let body;
+  try { body = await readJson(req); } catch { return res.status(400).json({ error: "Invalid JSON body" }); }
+  const agreementId = body?.agreementId;
+  const undo = body?.action === "undo";
+  if (!validId(agreementId) || (!undo && body.action !== undefined)) {
+    return res.status(400).json({ error: "Invalid agreement or action." });
+  }
+  const accountId = undo ? verifiedAccountId(req) : null;
+  if (undo && !accountId) return res.status(403).json({ error: "Sign in to SnowOS again." });
+  if (undo && !validId(body.returnEventId)) return res.status(400).json({ error: "A return event is required." });
+
+  const returnedAt = undo ? null : parseReturnTimestamp(body.returnDate);
+  if (!undo && !returnedAt) {
+    return res.status(400).json({ error: "returnDate is required (YYYY-MM-DD or ISO timestamp)" });
+  }
 
   try {
     await ensureSchema();
-
-    if (req.method !== "POST") {
-      res.statusCode = 405;
-      res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ error: "Method not allowed" }));
-      return;
-    }
-
-    const body = await readJson(req);
-    const agreementId = Number(body.agreementId);
-
-    if (!Number.isFinite(agreementId) || agreementId <= 0) {
-      res.statusCode = 400;
-      res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ error: "agreementId must be a positive number" }));
-      return;
-    }
-
-    const returnedBy = body.returnedBy ? String(body.returnedBy).slice(0, 200) : null;
-
-    // NEW: return date and comment
-    const returnedAt = parseReturnTimestamp(body.returnDate);
-    if (!returnedAt) {
-      res.statusCode = 400;
-      res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ error: "returnDate is required (YYYY-MM-DD or ISO timestamp)" }));
-      return;
-    }
-
-    const comment = body.comment ? String(body.comment).slice(0, 2000) : null;
-
-    const pool = getPool();
-    const client = await pool.connect();
+    const client = await getPool().connect();
     try {
       await client.query("BEGIN");
-
       const a = await client.query(
         `SELECT id, status FROM rental_agreements WHERE id = $1 FOR UPDATE;`,
         [agreementId]
@@ -80,21 +102,27 @@ module.exports = async (req, res) => {
 
       if (a.rowCount === 0) {
         await client.query("ROLLBACK");
-        res.statusCode = 404;
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ error: "Agreement not found" }));
-        return;
+        return res.status(404).json({ error: "Agreement not found" });
+      }
+
+      if (undo) {
+        const agreement = a.rows[0].status === "RETURNED"
+          ? await undoReturn(client, agreementId, body.returnEventId, accountId) : null;
+        if (!agreement) {
+          await client.query("ROLLBACK");
+          return res.status(409).json({ error: "This return no longer matches the agreement. Refresh and review its status." });
+        }
+        await client.query("COMMIT");
+        return res.status(200).json({ agreement });
       }
 
       if (a.rows[0].status !== "OUT") {
         await client.query("ROLLBACK");
-        res.statusCode = 409;
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ error: "Agreement is not outstanding" }));
-        return;
+        return res.status(409).json({ error: "Agreement is not outstanding" });
       }
 
-      // Mark returned using provided date
+      const returnedBy = body.returnedBy ? String(body.returnedBy).slice(0, 200) : null;
+      const comment = body.comment ? String(body.comment).slice(0, 2000) : null;
       const updated = await client.query(
         `UPDATE rental_agreements
          SET status = 'RETURNED', returned_at = $2::timestamptz
@@ -102,8 +130,6 @@ module.exports = async (req, res) => {
          RETURNING id, signer_first, signer_last, signed_at, status, returned_at;`,
         [agreementId, returnedAt]
       );
-
-      // Log return event using provided date + comment
       const ev = await client.query(
         `INSERT INTO return_events (agreement_id, returned_at, returned_by, notes)
          VALUES ($1, $2::timestamptz, $3, $4)
@@ -112,19 +138,14 @@ module.exports = async (req, res) => {
       );
 
       await client.query("COMMIT");
-
-      res.statusCode = 200;
-      res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ agreement: updated.rows[0], event: ev.rows[0] }));
+      return res.status(200).json({ agreement: updated.rows[0], event: ev.rows[0] });
     } catch (e) {
       await client.query("ROLLBACK");
       throw e;
     } finally {
       client.release();
     }
-  } catch (err) {
-    res.statusCode = 500;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: err.message || "Server error" }));
+  } catch {
+    return res.status(500).json({ error: "Could not confirm the change. Refresh and review the agreement." });
   }
 };
