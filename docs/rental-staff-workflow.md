@@ -156,6 +156,29 @@ Authorized responses include `Server-Timing` durations for `staff`, `schema`, an
 tokens, or customer content. Failed staff verification exposes no timing header.
 Use these phases to measure load latency without weakening authorization.
 
+### Correct a mistaken return
+
+In **Rental Returns**, filter by **RETURNED** or **ALL**. Include the date the
+agreement was signed in the search range. Choose **Undo return**, check the
+signer, agreement number and displayed return date, then select **Mark as OUT**
+only if the gear is still out. The record leaves a RETURNED-only list. Use OUT
+or ALL to find it again. If the action is unavailable or the record changed,
+refresh and verify the agreement before trying again.
+
+The staff-gated return endpoint locks the agreement and checks its current
+return event ID. Only one active event with the same timestamp qualifies.
+A correction keeps the original event and notes, records when the return was
+voided and which shared SnowOS account made the change, and clears the
+agreement's return date in the same transaction. It leaves signed waivers
+untouched. Future CSV exports exclude voided returns. Downloaded CSVs stay
+unchanged. A subsequent return creates its own event, even on the same date.
+
+The existing schema initializer adds nullable `voided_at` and `voided_by` fields
+to `return_events` and indexes active events by agreement. No historical rows
+need a backfill. For an isolated PostgreSQL check, run
+`node --test tests/returns-postgres.cjs` with `@electric-sql/pglite` 0.3.14 on
+the Node module path. The test uses a disposable in-memory database.
+
 ### Blank liability recovery
 
 If Smartwaiver rejects prefill creation with HTTP400, the error tab offers
